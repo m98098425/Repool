@@ -8,10 +8,17 @@
 (define-constant ERR_VOTING_PERIOD_ENDED (err u106))
 (define-constant ERR_ALREADY_VOTED (err u107))
 (define-constant ERR_INSUFFICIENT_STAKE (err u108))
+(define-constant ERR_REBALANCE_TOO_FREQUENT (err u109))
+(define-constant ERR_INVALID_RISK_SCORE (err u110))
+(define-constant ERR_POOL_TOO_YOUNG (err u111))
+(define-constant ERR_INSUFFICIENT_ACTIVITY (err u112))
 
 (define-data-var pool-counter uint u0)
 (define-data-var claim-counter uint u0)
 (define-data-var min-stake uint u1000000)
+(define-data-var rebalance-cooldown uint u1008)
+(define-data-var min-pool-age uint u144)
+(define-data-var risk-adjustment-factor uint u100)
 
 (define-map pools
   { pool-id: uint }
@@ -22,7 +29,13 @@
     premium-rate: uint,
     max-coverage: uint,
     active: bool,
-    created-at: uint
+    created-at: uint,
+    last-rebalance: uint,
+    risk-score: uint,
+    total-claims: uint,
+    total-payouts: uint,
+    participant-count: uint,
+    performance-score: uint
   }
 )
 
@@ -60,6 +73,29 @@
   { balance: uint }
 )
 
+(define-map pool-metrics
+  { pool-id: uint }
+  {
+    claim-frequency: uint,
+    avg-claim-amount: uint,
+    approval-rate: uint,
+    utilization-rate: uint,
+    liquidity-ratio: uint
+  }
+)
+
+(define-map rebalance-history
+  { pool-id: uint, rebalance-id: uint }
+  {
+    old-premium-rate: uint,
+    new-premium-rate: uint,
+    old-max-coverage: uint,
+    new-max-coverage: uint,
+    trigger-reason: (string-ascii 50),
+    executed-at: uint
+  }
+)
+
 (define-public (create-pool (name (string-ascii 50)) (premium-rate uint) (max-coverage uint))
   (let
     (
@@ -76,7 +112,23 @@
         premium-rate: premium-rate,
         max-coverage: max-coverage,
         active: true,
-        created-at: stacks-block-height
+        created-at: stacks-block-height,
+        last-rebalance: u0,
+        risk-score: u500,
+        total-claims: u0,
+        total-payouts: u0,
+        participant-count: u0,
+        performance-score: u1000
+      }
+    )
+    (map-set pool-metrics
+      { pool-id: pool-id }
+      {
+        claim-frequency: u0,
+        avg-claim-amount: u0,
+        approval-rate: u0,
+        utilization-rate: u0,
+        liquidity-ratio: u1000
       }
     )
     (var-set pool-counter pool-id)
@@ -100,7 +152,10 @@
     )
     (map-set pools
       { pool-id: pool-id }
-      (merge pool { total-funds: (+ (get total-funds pool) stake-amount) })
+      (merge pool { 
+        total-funds: (+ (get total-funds pool) stake-amount),
+        participant-count: (+ (get participant-count pool) u1)
+      })
     )
     (map-set pool-participants
       { pool-id: pool-id, participant: tx-sender }
@@ -169,6 +224,10 @@
         voting-deadline: (+ stacks-block-height u144)
       }
     )
+    (map-set pools
+      { pool-id: pool-id }
+      (merge pool { total-claims: (+ (get total-claims pool) u1) })
+    )
     (var-set claim-counter claim-id)
     (ok claim-id)
   )
@@ -218,7 +277,10 @@
         (try! (as-contract (stx-transfer? (get amount claim) tx-sender (get claimant claim))))
         (map-set pools
           { pool-id: (get pool-id claim) }
-          (merge pool { total-funds: (- (get total-funds pool) (get amount claim)) })
+          (merge pool { 
+            total-funds: (- (get total-funds pool) (get amount claim)),
+            total-payouts: (+ (get total-payouts pool) (get amount claim))
+          })
         )
         (map-set claims
           { claim-id: claim-id }
@@ -270,5 +332,234 @@
     (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
     (var-set min-stake new-min-stake)
     (ok new-min-stake)
+  )
+)
+
+(define-private (calculate-risk-score (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) (err u0)))
+      (metrics (unwrap! (map-get? pool-metrics { pool-id: pool-id }) (err u0)))
+      (claim-rate (if (> (get participant-count pool) u0) 
+                    (/ (* (get total-claims pool) u1000) (get participant-count pool)) 
+                    u0))
+      (payout-rate (if (> (get total-funds pool) u0) 
+                     (/ (* (get total-payouts pool) u1000) (get total-funds pool)) 
+                     u0))
+      (frequency-score (if (> claim-rate u100) u800 u200))
+      (payout-score (if (> payout-rate u500) u800 u200))
+      (liquidity-score (if (< (get liquidity-ratio metrics) u300) u800 u200))
+      (combined-score (+ frequency-score (+ payout-score liquidity-score)))
+    )
+    (ok (if (< combined-score u1000) combined-score u1000))
+  )
+)
+
+(define-private (calculate-optimal-premium (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) (err u0)))
+      (risk-score (unwrap! (calculate-risk-score pool-id) (err u0)))
+      (base-premium (get premium-rate pool))
+      (risk-multiplier (if (> risk-score u700) u150 
+                         (if (> risk-score u500) u120 u100)))
+      (adjusted-premium (/ (* base-premium risk-multiplier) u100))
+    )
+    (ok (if (< adjusted-premium u10000) adjusted-premium u10000))
+  )
+)
+
+(define-private (calculate-optimal-coverage (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) (err u0)))
+      (risk-score (unwrap! (calculate-risk-score pool-id) (err u0)))
+      (base-coverage (get max-coverage pool))
+      (coverage-multiplier (if (> risk-score u700) u80 
+                             (if (> risk-score u500) u90 u110)))
+      (adjusted-coverage (/ (* base-coverage coverage-multiplier) u100))
+    )
+    (ok (if (> adjusted-coverage u100000) adjusted-coverage u100000))
+  )
+)
+
+(define-private (update-pool-metrics (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) (err u0)))
+      (current-metrics (unwrap! (map-get? pool-metrics { pool-id: pool-id }) (err u0)))
+      (pool-age (- stacks-block-height (get created-at pool)))
+      (claim-frequency (if (> pool-age u0) 
+                         (/ (* (get total-claims pool) u1000) pool-age) 
+                         u0))
+      (avg-claim-amount (if (> (get total-claims pool) u0) 
+                          (/ (get total-payouts pool) (get total-claims pool)) 
+                          u0))
+      (utilization-rate (if (> (get total-funds pool) u0) 
+                          (/ (* (get total-payouts pool) u1000) (get total-funds pool)) 
+                          u0))
+      (liquidity-ratio (if (> (get total-payouts pool) u0) 
+                         (/ (* (get total-funds pool) u1000) (get total-payouts pool)) 
+                         u1000))
+    )
+    (map-set pool-metrics
+      { pool-id: pool-id }
+      {
+        claim-frequency: claim-frequency,
+        avg-claim-amount: avg-claim-amount,
+        approval-rate: (get approval-rate current-metrics),
+        utilization-rate: utilization-rate,
+        liquidity-ratio: liquidity-ratio
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-private (should-rebalance (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) (err false)))
+      (metrics (unwrap! (map-get? pool-metrics { pool-id: pool-id }) (err false)))
+      (pool-age (- stacks-block-height (get created-at pool)))
+      (last-rebalance-age (- stacks-block-height (get last-rebalance pool)))
+      (risk-score (unwrap! (calculate-risk-score pool-id) (err false)))
+      (high-risk (> risk-score u700))
+      (high-utilization (> (get utilization-rate metrics) u800))
+      (low-liquidity (< (get liquidity-ratio metrics) u300))
+      (cooldown-passed (> last-rebalance-age (var-get rebalance-cooldown)))
+      (pool-mature (> pool-age (var-get min-pool-age)))
+      (sufficient-activity (> (get total-claims pool) u2))
+    )
+    (ok (and pool-mature 
+             (and sufficient-activity 
+                  (and cooldown-passed 
+                       (or high-risk (or high-utilization low-liquidity))))))
+  )
+)
+
+(define-public (trigger-rebalance (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (should-rebalance-result (unwrap! (should-rebalance pool-id) ERR_INSUFFICIENT_ACTIVITY))
+      (pool-age (- stacks-block-height (get created-at pool)))
+      (last-rebalance-age (- stacks-block-height (get last-rebalance pool)))
+    )
+    (asserts! (get active pool) ERR_POOL_NOT_FOUND)
+    (asserts! (> pool-age (var-get min-pool-age)) ERR_POOL_TOO_YOUNG)
+    (asserts! (> last-rebalance-age (var-get rebalance-cooldown)) ERR_REBALANCE_TOO_FREQUENT)
+    (asserts! (> (get total-claims pool) u2) ERR_INSUFFICIENT_ACTIVITY)
+    (asserts! should-rebalance-result ERR_INSUFFICIENT_ACTIVITY)
+    (try! (update-pool-metrics pool-id))
+    (let
+      (
+        (old-premium (get premium-rate pool))
+        (old-coverage (get max-coverage pool))
+        (new-premium (unwrap! (calculate-optimal-premium pool-id) ERR_INVALID_RISK_SCORE))
+        (new-coverage (unwrap! (calculate-optimal-coverage pool-id) ERR_INVALID_RISK_SCORE))
+        (risk-score (unwrap! (calculate-risk-score pool-id) ERR_INVALID_RISK_SCORE))
+        (rebalance-id (+ (get total-claims pool) u1))
+        (trigger-reason (if (> risk-score u700) "high-risk" "optimization"))
+      )
+      (map-set pools
+        { pool-id: pool-id }
+        (merge pool {
+          premium-rate: new-premium,
+          max-coverage: new-coverage,
+          last-rebalance: stacks-block-height,
+          risk-score: risk-score,
+          performance-score: (- u1000 (/ risk-score u1))
+        })
+      )
+      (map-set rebalance-history
+        { pool-id: pool-id, rebalance-id: rebalance-id }
+        {
+          old-premium-rate: old-premium,
+          new-premium-rate: new-premium,
+          old-max-coverage: old-coverage,
+          new-max-coverage: new-coverage,
+          trigger-reason: trigger-reason,
+          executed-at: stacks-block-height
+        }
+      )
+      (ok {
+        old-premium: old-premium,
+        new-premium: new-premium,
+        old-coverage: old-coverage,
+        new-coverage: new-coverage,
+        risk-score: risk-score
+      })
+    )
+  )
+)
+
+(define-public (auto-rebalance-check (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (should-rebalance-result (unwrap! (should-rebalance pool-id) ERR_INSUFFICIENT_ACTIVITY))
+    )
+    (asserts! (get active pool) ERR_POOL_NOT_FOUND)
+    (if should-rebalance-result
+      (trigger-rebalance pool-id)
+      (ok {
+        old-premium: u0,
+        new-premium: u0,
+        old-coverage: u0,
+        new-coverage: u0,
+        risk-score: u0
+      })
+    )
+  )
+)
+
+(define-read-only (get-pool-metrics (pool-id uint))
+  (map-get? pool-metrics { pool-id: pool-id })
+)
+
+(define-read-only (get-rebalance-history (pool-id uint) (rebalance-id uint))
+  (map-get? rebalance-history { pool-id: pool-id, rebalance-id: rebalance-id })
+)
+
+(define-read-only (get-pool-risk-score (pool-id uint))
+  (match (calculate-risk-score pool-id)
+    success (ok success)
+    error (err error)
+  )
+)
+
+(define-read-only (check-rebalance-needed (pool-id uint))
+  (match (should-rebalance pool-id)
+    success (ok success)
+    error (err error)
+  )
+)
+
+(define-read-only (get-optimal-parameters (pool-id uint))
+  (let
+    (
+      (optimal-premium (unwrap! (calculate-optimal-premium pool-id) (err u0)))
+      (optimal-coverage (unwrap! (calculate-optimal-coverage pool-id) (err u0)))
+      (risk-score (unwrap! (calculate-risk-score pool-id) (err u0)))
+    )
+    (ok {
+      optimal-premium: optimal-premium,
+      optimal-coverage: optimal-coverage,
+      risk-score: risk-score
+    })
+  )
+)
+
+(define-public (set-rebalance-parameters (new-cooldown uint) (new-min-age uint) (new-risk-factor uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> new-cooldown u0) ERR_INVALID_AMOUNT)
+    (asserts! (> new-min-age u0) ERR_INVALID_AMOUNT)
+    (asserts! (> new-risk-factor u0) ERR_INVALID_AMOUNT)
+    (var-set rebalance-cooldown new-cooldown)
+    (var-set min-pool-age new-min-age)
+    (var-set risk-adjustment-factor new-risk-factor)
+    (ok { cooldown: new-cooldown, min-age: new-min-age, risk-factor: new-risk-factor })
   )
 )
