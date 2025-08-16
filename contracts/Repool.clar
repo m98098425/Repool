@@ -12,6 +12,12 @@
 (define-constant ERR_INVALID_RISK_SCORE (err u110))
 (define-constant ERR_POOL_TOO_YOUNG (err u111))
 (define-constant ERR_INSUFFICIENT_ACTIVITY (err u112))
+(define-constant ERR_DELEGATION_NOT_FOUND (err u113))
+(define-constant ERR_ALREADY_DELEGATED (err u114))
+(define-constant ERR_CANNOT_DELEGATE_TO_SELF (err u115))
+(define-constant ERR_DELEGATE_NOT_QUALIFIED (err u116))
+(define-constant ERR_DELEGATION_COOLDOWN (err u117))
+(define-constant ERR_INSUFFICIENT_DELEGATION_POWER (err u118))
 
 (define-data-var pool-counter uint u0)
 (define-data-var claim-counter uint u0)
@@ -19,6 +25,8 @@
 (define-data-var rebalance-cooldown uint u1008)
 (define-data-var min-pool-age uint u144)
 (define-data-var risk-adjustment-factor uint u100)
+(define-data-var delegation-cooldown uint u144)
+(define-data-var min-delegate-stake uint u5000000)
 
 (define-map pools
   { pool-id: uint }
@@ -93,6 +101,37 @@
     new-max-coverage: uint,
     trigger-reason: (string-ascii 50),
     executed-at: uint
+  }
+)
+
+(define-map delegations
+  { pool-id: uint, delegator: principal }
+  {
+    delegate: principal,
+    delegated-at: uint,
+    vote-power: uint,
+    active: bool
+  }
+)
+
+(define-map delegate-stats
+  { pool-id: uint, delegate: principal }
+  {
+    total-delegated-power: uint,
+    delegator-count: uint,
+    votes-cast: uint,
+    reputation-score: uint,
+    last-vote: uint
+  }
+)
+
+(define-map delegate-registrations
+  { pool-id: uint, delegate: principal }
+  {
+    registered-at: uint,
+    min-stake-met: bool,
+    bio: (string-ascii 100),
+    active: bool
   }
 )
 
@@ -233,6 +272,113 @@
   )
 )
 
+(define-public (register-delegate (pool-id uint) (bio (string-ascii 100)))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (participant (unwrap! (map-get? pool-participants { pool-id: pool-id, participant: tx-sender }) ERR_UNAUTHORIZED))
+      (existing-registration (map-get? delegate-registrations { pool-id: pool-id, delegate: tx-sender }))
+      (min-stake-required (var-get min-delegate-stake))
+      (meets-stake-requirement (>= (get stake participant) min-stake-required))
+    )
+    (asserts! (get active pool) ERR_POOL_NOT_FOUND)
+    (asserts! (is-none existing-registration) ERR_ALREADY_DELEGATED)
+    (asserts! meets-stake-requirement ERR_DELEGATE_NOT_QUALIFIED)
+    (map-set delegate-registrations
+      { pool-id: pool-id, delegate: tx-sender }
+      {
+        registered-at: stacks-block-height,
+        min-stake-met: meets-stake-requirement,
+        bio: bio,
+        active: true
+      }
+    )
+    (map-set delegate-stats
+      { pool-id: pool-id, delegate: tx-sender }
+      {
+        total-delegated-power: u0,
+        delegator-count: u0,
+        votes-cast: u0,
+        reputation-score: u1000,
+        last-vote: u0
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (delegate-voting-power (pool-id uint) (delegate principal))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (delegator-participant (unwrap! (map-get? pool-participants { pool-id: pool-id, participant: tx-sender }) ERR_UNAUTHORIZED))
+      (delegate-registration (unwrap! (map-get? delegate-registrations { pool-id: pool-id, delegate: delegate }) ERR_DELEGATE_NOT_QUALIFIED))
+      (existing-delegation (map-get? delegations { pool-id: pool-id, delegator: tx-sender }))
+      (vote-power (get stake delegator-participant))
+      (current-stats (default-to 
+        { total-delegated-power: u0, delegator-count: u0, votes-cast: u0, reputation-score: u1000, last-vote: u0 }
+        (map-get? delegate-stats { pool-id: pool-id, delegate: delegate })))
+    )
+    (asserts! (get active pool) ERR_POOL_NOT_FOUND)
+    (asserts! (get active delegate-registration) ERR_DELEGATE_NOT_QUALIFIED)
+    (asserts! (not (is-eq tx-sender delegate)) ERR_CANNOT_DELEGATE_TO_SELF)
+    (asserts! (is-none existing-delegation) ERR_ALREADY_DELEGATED)
+    (map-set delegations
+      { pool-id: pool-id, delegator: tx-sender }
+      {
+        delegate: delegate,
+        delegated-at: stacks-block-height,
+        vote-power: vote-power,
+        active: true
+      }
+    )
+    (map-set delegate-stats
+      { pool-id: pool-id, delegate: delegate }
+      {
+        total-delegated-power: (+ (get total-delegated-power current-stats) vote-power),
+        delegator-count: (+ (get delegator-count current-stats) u1),
+        votes-cast: (get votes-cast current-stats),
+        reputation-score: (get reputation-score current-stats),
+        last-vote: (get last-vote current-stats)
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (revoke-delegation (pool-id uint))
+  (let
+    (
+      (pool (unwrap! (map-get? pools { pool-id: pool-id }) ERR_POOL_NOT_FOUND))
+      (delegation (unwrap! (map-get? delegations { pool-id: pool-id, delegator: tx-sender }) ERR_DELEGATION_NOT_FOUND))
+      (delegate (get delegate delegation))
+      (vote-power (get vote-power delegation))
+      (current-stats (unwrap! (map-get? delegate-stats { pool-id: pool-id, delegate: delegate }) ERR_DELEGATION_NOT_FOUND))
+      (last-delegation-time (get delegated-at delegation))
+      (cooldown-period (var-get delegation-cooldown))
+      (cooldown-passed (> (- stacks-block-height last-delegation-time) cooldown-period))
+    )
+    (asserts! (get active pool) ERR_POOL_NOT_FOUND)
+    (asserts! (get active delegation) ERR_DELEGATION_NOT_FOUND)
+    (asserts! cooldown-passed ERR_DELEGATION_COOLDOWN)
+    (map-set delegations
+      { pool-id: pool-id, delegator: tx-sender }
+      (merge delegation { active: false })
+    )
+    (map-set delegate-stats
+      { pool-id: pool-id, delegate: delegate }
+      {
+        total-delegated-power: (- (get total-delegated-power current-stats) vote-power),
+        delegator-count: (- (get delegator-count current-stats) u1),
+        votes-cast: (get votes-cast current-stats),
+        reputation-score: (get reputation-score current-stats),
+        last-vote: (get last-vote current-stats)
+      }
+    )
+    (ok true)
+  )
+)
+
 (define-public (vote-on-claim (claim-id uint) (vote bool))
   (let
     (
@@ -257,6 +403,50 @@
       )
     )
     (ok true)
+  )
+)
+
+(define-public (delegate-vote-on-claim (claim-id uint) (vote bool))
+  (let
+    (
+      (claim (unwrap! (map-get? claims { claim-id: claim-id }) ERR_CLAIM_NOT_FOUND))
+      (existing-vote (map-get? claim-votes { claim-id: claim-id, voter: tx-sender }))
+      (delegate-registration (unwrap! (map-get? delegate-registrations { pool-id: (get pool-id claim), delegate: tx-sender }) ERR_DELEGATE_NOT_QUALIFIED))
+      (current-stats (unwrap! (map-get? delegate-stats { pool-id: (get pool-id claim), delegate: tx-sender }) ERR_DELEGATE_NOT_QUALIFIED))
+      (voting-power (get total-delegated-power current-stats))
+    )
+    (asserts! (is-none existing-vote) ERR_ALREADY_VOTED)
+    (asserts! (<= stacks-block-height (get voting-deadline claim)) ERR_VOTING_PERIOD_ENDED)
+    (asserts! (is-eq (get status claim) "pending") ERR_CLAIM_ALREADY_PROCESSED)
+    (asserts! (get active delegate-registration) ERR_DELEGATE_NOT_QUALIFIED)
+    (asserts! (> voting-power u0) ERR_INSUFFICIENT_DELEGATION_POWER)
+    (map-set claim-votes
+      { claim-id: claim-id, voter: tx-sender }
+      { vote: vote, voted-at: stacks-block-height }
+    )
+    (if vote
+      (map-set claims
+        { claim-id: claim-id }
+        (merge claim { votes-for: (+ (get votes-for claim) voting-power) })
+      )
+      (map-set claims
+        { claim-id: claim-id }
+        (merge claim { votes-against: (+ (get votes-against claim) voting-power) })
+      )
+    )
+    (map-set delegate-stats
+      { pool-id: (get pool-id claim), delegate: tx-sender }
+      {
+        total-delegated-power: (get total-delegated-power current-stats),
+        delegator-count: (get delegator-count current-stats),
+        votes-cast: (+ (get votes-cast current-stats) u1),
+        reputation-score: (if (< (+ (get reputation-score current-stats) u10) u2000) 
+                           (+ (get reputation-score current-stats) u10) 
+                           u2000),
+        last-vote: stacks-block-height
+      }
+    )
+    (ok voting-power)
   )
 )
 
@@ -563,3 +753,49 @@
     (ok { cooldown: new-cooldown, min-age: new-min-age, risk-factor: new-risk-factor })
   )
 )
+
+(define-read-only (get-delegation (pool-id uint) (delegator principal))
+  (map-get? delegations { pool-id: pool-id, delegator: delegator })
+)
+
+(define-read-only (get-delegate-stats (pool-id uint) (delegate principal))
+  (map-get? delegate-stats { pool-id: pool-id, delegate: delegate })
+)
+
+(define-read-only (get-delegate-registration (pool-id uint) (delegate principal))
+  (map-get? delegate-registrations { pool-id: pool-id, delegate: delegate })
+)
+
+(define-read-only (is-qualified-delegate (pool-id uint) (delegate principal))
+  (match (map-get? delegate-registrations { pool-id: pool-id, delegate: delegate })
+    registration (and (get active registration) (get min-stake-met registration))
+    false
+  )
+)
+
+(define-read-only (get-delegator-voting-power (pool-id uint) (delegator principal))
+  (match (map-get? delegations { pool-id: pool-id, delegator: delegator })
+    delegation (if (get active delegation) (get vote-power delegation) u0)
+    u0
+  )
+)
+
+(define-read-only (get-delegate-total-power (pool-id uint) (delegate principal))
+  (match (map-get? delegate-stats { pool-id: pool-id, delegate: delegate })
+    stats (get total-delegated-power stats)
+    u0
+  )
+)
+
+(define-public (set-delegation-parameters (new-cooldown uint) (new-min-stake uint))
+  (begin
+    (asserts! (is-eq tx-sender CONTRACT_OWNER) ERR_UNAUTHORIZED)
+    (asserts! (> new-cooldown u0) ERR_INVALID_AMOUNT)
+    (asserts! (> new-min-stake u0) ERR_INVALID_AMOUNT)
+    (var-set delegation-cooldown new-cooldown)
+    (var-set min-delegate-stake new-min-stake)
+    (ok { cooldown: new-cooldown, min-stake: new-min-stake })
+  )
+)
+
+
